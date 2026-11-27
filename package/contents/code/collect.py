@@ -16,6 +16,12 @@ NAME against its Claude config dir PATH, in `--rows` mode, which returns only co
 per-request token counts (never transcript text). The last good result per host is
 cached, so an unreachable host shows as stale instead of vanishing, and an offline host
 is skipped for a few minutes instead of stalling every refresh (`--force` retries now).
+
+Plan limits: the 5-hour and weekly percentages the Claude apps show are read from the
+same endpoint Claude Code's /usage view uses, with the OAuth token Claude Code keeps in
+its credentials file (read only, never refreshed or sent anywhere else). They are cached
+for LIMITS_TTL seconds; when the call fails the last result is shown as stale and the
+5-hour block falls back to the local estimate. `--no-limits` turns this off.
 """
 import argparse
 import json
@@ -26,6 +32,8 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 from datetime import date, datetime, time as dtime, timedelta, timezone
@@ -39,6 +47,10 @@ BLOCK = timedelta(hours=5)
 RETAIN_DAYS = 35          # cache window; covers the 30-day view and remote --rows (31 days)
 OFFLINE_BACKOFF = 300     # seconds to skip an offline remote host before trying again
 MIN_BURN_WINDOW = 900     # seconds; burn rate isn't extrapolated from less than this
+LIMITS_URL = "https://api.anthropic.com/api/oauth/usage"
+LIMITS_TTL = 55           # seconds a fetched limits result is reused (--force skips it)
+LIMIT_LABELS = {"session": "5-hour limit", "weekly_all": "Weekly · all models",
+                "weekly_opus": "Weekly · Opus", "weekly_sonnet": "Weekly · Sonnet"}
 
 # Relative price weights shared by Claude models (input = 1). Only ratios: the absolute
 # rate per model is calibrated from Claude Code's own cost snapshots.
@@ -289,13 +301,72 @@ def fetch_remote(spec, force=False):
     return name, data.get("msgs", []), data.get("costs", {}), status
 
 
+def fetch_limits(force=False):
+    """Plan usage limits from Anthropic, as {ok, plan, limits: [{kind, label, percent,
+    resetsAt}], stale, error, fetched}. Never raises."""
+    cache = CACHE.with_name("claude-usage-plasmoid-limits.json")
+    try:
+        old = json.loads(cache.read_text())
+    except (OSError, ValueError):
+        old = None
+    if old and old.get("ok") and not force and time.time() - old.get("at", 0) < LIMITS_TTL:
+        return old
+    out = {"ok": False, "plan": "", "limits": [], "stale": False, "error": ""}
+    try:
+        creds = json.loads((CLAUDE_DIR / ".credentials.json").read_text()).get("claudeAiOauth") or {}
+        token = creds.get("accessToken")
+        if not token:
+            raise RuntimeError("not signed in to Claude Code")
+        if creds.get("expiresAt") and creds["expiresAt"] / 1000 < time.time():
+            raise RuntimeError("sign-in expired; run Claude Code to renew it")
+        out["plan"] = (creds.get("subscriptionType") or "").capitalize()
+        req = urllib.request.Request(LIMITS_URL, headers={
+            "Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": "claude-usage-plasmoid"})
+        with urllib.request.urlopen(req, timeout=8) as res:
+            data = json.loads(res.read())
+        limits = []
+        for e in data.get("limits") or []:
+            if isinstance(e, dict) and e.get("percent") is not None:
+                kind = e.get("kind") or ""
+                limits.append({"kind": kind, "label": LIMIT_LABELS.get(kind, kind.replace("_", " ").capitalize()),
+                               "percent": float(e["percent"]), "resetsAt": e.get("resets_at")})
+        if not limits:  # older response shape
+            for key, kind in (("five_hour", "session"), ("seven_day", "weekly_all"),
+                              ("seven_day_opus", "weekly_opus"), ("seven_day_sonnet", "weekly_sonnet")):
+                e = data.get(key)
+                if isinstance(e, dict) and e.get("utilization") is not None:
+                    limits.append({"kind": kind, "label": LIMIT_LABELS[kind],
+                                   "percent": float(e["utilization"]), "resetsAt": e.get("resets_at")})
+        if not limits:
+            raise RuntimeError("no limits in response")
+        out.update(ok=True, limits=limits, at=time.time(),
+                   fetched=datetime.now(timezone.utc).isoformat())
+        try:
+            cache.write_text(json.dumps(out))
+        except OSError:
+            pass
+        return out
+    except urllib.error.HTTPError as e:
+        out["error"] = "sign-in rejected; run Claude Code to renew it" if e.code in (401, 403) else f"HTTP {e.code}"
+    except FileNotFoundError:
+        out["error"] = "not signed in to Claude Code"
+    except (OSError, ValueError, RuntimeError, AttributeError) as e:
+        out["error"] = str(getattr(e, "reason", "") or e) or type(e).__name__
+    if old and old.get("limits"):
+        return {**old, "ok": False, "stale": True, "error": out["error"]}
+    return out
+
+
 def local_day_start(days_ago=0):
     """Local midnight `days_ago` days back, with that day's own UTC offset (DST-safe)."""
     return datetime.combine(date.today() - timedelta(days=days_ago), dtime.min).astimezone()
 
 
-def summarise(remotes=(), top_n=5, force=False):
+def summarise(remotes=(), top_n=5, force=False, limits=True):
     me = socket.gethostname().split(".")[0]
+    with ThreadPoolExecutor(max_workers=1) as lp:
+        lim_future = lp.submit(fetch_limits, force) if limits else None
     msgs, costs = local_data()
     sources = [(me, msgs, costs, {"name": me, "ok": True, "stale": False, "error": "", "local": True})]
     if remotes:
@@ -365,20 +436,38 @@ def summarise(remotes=(), top_n=5, force=False):
         b["models"], b["projects"], b["hosts"] = top(models, top_n), top(projects, top_n), top(hosts, 0)
         return b
 
-    # Current 5-hour block: starts at the first message (floored to the hour) after the
-    # previous block ended, the way Claude's rolling usage windows behave.
+    lim = lim_future.result() if lim_future else None
+    session = next((l for l in (lim or {}).get("limits", []) if l["kind"] == "session"), None)
+    server_end = None
+    if session and session.get("resetsAt"):
+        try:
+            server_end = datetime.fromisoformat(session["resetsAt"].replace("Z", "+00:00"))
+            # Reported times jitter by fractions of a second between calls; the block's
+            # start is used as a stable key (alerts), so round to the minute.
+            server_end = (server_end + timedelta(seconds=30)).replace(second=0, microsecond=0)
+        except ValueError:
+            pass
+
+    # Current 5-hour block. The server's reset time is authoritative when known; otherwise
+    # estimate it: the first message (floored to the hour) after the previous block ended.
     block_start = block_end = first_ts = None
-    for ts, _, _ in rows:
-        if block_end is None or ts >= block_end:
-            block_start = ts.replace(minute=0, second=0, microsecond=0)
-            block_end = block_start + BLOCK
-            first_ts = ts
+    if server_end and server_end > now:
+        block_end, block_start = server_end, server_end - BLOCK
+        first_ts = next((ts for ts, _, _ in rows if ts >= block_start), now)
+    else:
+        for ts, _, _ in rows:
+            if block_end is None or ts >= block_end:
+                block_start = ts.replace(minute=0, second=0, microsecond=0)
+                block_end = block_start + BLOCK
+                first_ts = ts
     block = None
     if block_end and block_end > now:
         block = bucket(block_start)
         block["start"] = block_start.isoformat()
         block["end"] = block_end.isoformat()
         block["minutesLeft"] = int((block_end - now).total_seconds() // 60)
+        block["estimated"] = not (server_end and server_end > now)
+        block["percent"] = session["percent"] if session and not block["estimated"] else None
         # Burn rate since the block's first request, projected to the reset if it continues.
         hours = max((now - first_ts).total_seconds(), MIN_BURN_WINDOW) / 3600
         left = (block_end - now).total_seconds() / 3600
@@ -403,6 +492,7 @@ def summarise(remotes=(), top_n=5, force=False):
         "days": days,
         "lastActivity": rows[-1][0].isoformat() if rows else None,
         "hosts": [s for *_, s in sources],
+        "limits": lim,
     }
 
 
@@ -421,6 +511,8 @@ def text_line(out, period):
     cost = b["cost"]
     parts = [fmt_tokens(b["tokens"]), f"${cost:.0f}" if cost >= 100 else f"${cost:.2f}"]
     blk = out.get("block")
+    if blk and blk.get("percent") is not None:
+        parts.append(f"{blk['percent']:.0f}%")
     if blk:
         m = blk["minutesLeft"]
         parts.append(f"⟳ {m // 60}h{m % 60:02d}" if m >= 60 else f"⟳ {m}m")
@@ -442,6 +534,8 @@ if __name__ == "__main__":
                     help="projects/models listed before the rest are grouped as Other (0 = all)")
     ap.add_argument("--force", action="store_true",
                     help="contact remote hosts even if they were offline a moment ago")
+    ap.add_argument("--no-limits", action="store_true",
+                    help="don't fetch plan usage limits from Anthropic (local estimate only)")
     ap.add_argument("--rows", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--days", type=int, default=31, help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -453,7 +547,7 @@ if __name__ == "__main__":
         sys.exit(0)
     t0 = time.monotonic()
     try:
-        out = summarise(args.remote, max(0, args.top), args.force)
+        out = summarise(args.remote, max(0, args.top), args.force, not args.no_limits)
     except Exception as e:  # the widget shows this instead of going blank
         out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
     out["elapsedMs"] = int((time.monotonic() - t0) * 1000)

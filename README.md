@@ -9,11 +9,18 @@ session logs in `~/.claude/projects/**/*.jsonl`. No network access and no creden
 
 - **Panel:** tokens · ≈cost · time until the current 5-hour block resets (configurable).
   Middle-click refreshes. Optionally shows only the icon when no block is active.
+- **Plan limits:** the same 5-hour and weekly percentages (and reset times) the Claude
+  apps show, fetched from Anthropic with Claude Code's existing sign-in on this computer
+  (`~/.claude/.credentials.json`, read only). They count everything on your plan, so chat
+  and other devices included. The 5-hour block uses the server's real window. If the
+  call fails, the last result is shown as stale and the block falls back to a local
+  estimate. The endpoint is undocumented; turn it off in settings or with `--no-limits`.
 - **Popup:** current 5-hour block with burn rate and projected cost at reset, Today /
   7 days / 30 days totals, daily bar chart, top projects and models (how many is
   configurable; the rest are grouped as "others").
 - **Alerts:** optional notification when the 5-hour block or the day passes a dollar
-  amount you set (once per block / per day).
+  amount you set (once per block / per day). Also optionally when a plan limit passes a
+  percentage (once per limit window).
 - **Right-click → Copy Summary** puts a plain-text summary on the clipboard.
 - **Cost** is an API-equivalent estimate. Each model's $/token rate is calibrated from
   Claude Code's own `cost-state` snapshots, so no prices are hard-coded. It is not what
