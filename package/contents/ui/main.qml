@@ -68,7 +68,7 @@ PlasmoidItem {
     function fmtReset(iso) {
         if (!iso) return ""
         const d = new Date(iso)
-        if (d - new Date() < 20 * 3600 * 1000) return i18n("Resets at %1", fmtTime(iso))
+        if (d - new Date() < 20 * 3600 * 1000) return i18n("Reset: %1", fmtTime(iso))
         return i18n("Resets %1 %2", d.toLocaleDateString(Qt.locale(), "ddd"), fmtTime(iso))
     }
 
@@ -80,14 +80,14 @@ PlasmoidItem {
     }
 
     function fmtTokens(n) {
-        if (n === undefined || n === null) return "–"
+        if (n === undefined || n === null) return "-"
         if (n >= 1e9) return (n / 1e9).toFixed(n >= 1e10 ? 0 : 1) + "B"
         if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M"
         if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "K"
         return String(n)
     }
     function fmtCost(c) {
-        if (c === undefined || c === null) return "–"
+        if (c === undefined || c === null) return "-"
         return "$" + (c >= 100 ? c.toFixed(0) : c.toFixed(2))
     }
     function fmtMinutes(m) {
@@ -96,6 +96,20 @@ PlasmoidItem {
     }
     function fmtTime(iso) {
         return iso ? new Date(iso).toLocaleTimeString(Qt.locale(), Locale.ShortFormat) : ""
+    }
+    // Tooltip-only reset: a clock time, or a weekday plus time once it is further out.
+    function tipUntil(iso) {
+        if (!iso) return ""
+        const d = new Date(iso)
+        const time = fmtTime(iso)
+        if (d - new Date() < 20 * 3600 * 1000) return time
+        return d.toLocaleDateString(Qt.locale(), "ddd") + " " + time
+    }
+    function tipLimitLabel(kind, label) {
+        if (kind === "weekly_all") return i18n("Weekly")
+        if (kind === "weekly_opus") return i18n("Opus")
+        if (kind === "weekly_sonnet") return i18n("Sonnet")
+        return label || kind
     }
     // force: also retry remote hosts that were offline a moment ago (manual refreshes).
     function refresh(force) {
@@ -219,23 +233,37 @@ PlasmoidItem {
     toolTipSubText: {
         if (errorText) return errorText
         if (!usage) return i18n("Loading…")
+        const lines = []
+        if (limits) {
+            for (const l of limits.limits) {
+                const when = tipUntil(l.resetsAt)
+                lines.push(when
+                    ? i18n("%1: %2 until %3", tipLimitLabel(l.kind, l.label), fmtPercent(l.percent), when)
+                    : i18n("%1: %2", tipLimitLabel(l.kind, l.label), fmtPercent(l.percent)))
+            }
+            if (limits.stale) lines.push(i18n("as of %1", fmtTime(limits.fetched)))
+            lines.push("")
+        }
         const t = usage.today, b = usage.block
-        let s = ""
-        if (limits)
-            for (const l of limits.limits)
-                s += i18n("%1: %2 · %3", l.label, fmtPercent(l.percent), fmtReset(l.resetsAt)) + "\n"
-        s += i18n("Today: %1 tokens · ≈%2", fmtTokens(t.tokens), fmtCost(t.cost))
-        if (b) s += "\n" + i18n("5h block: %1 tokens · resets in %2", fmtTokens(b.tokens), fmtMinutes(b.minutesLeft))
-                    + "\n" + blockLine(b)
-        else s += "\n" + i18n("No active 5-hour block")
-        s += "\n" + i18n("Middle-click to refresh")
+        lines.push(i18n("Today: %1 · ≈%2", fmtTokens(t.tokens), fmtCost(t.cost)))
+        if (b) {
+            lines.push(i18n("Block: %1 · %2 left", fmtTokens(b.tokens), fmtMinutes(b.minutesLeft)))
+            lines.push(i18n("Pace: %1", blockLine(b)))
+        } else {
+            lines.push(i18n("No active 5-hour block"))
+        }
+        const notes = []
         for (const h of errorHosts)
-            s += "\n⚠ " + h.name + ": " + shortError(h.error)
+            notes.push("⚠ " + h.name + ": " + shortError(h.error))
         for (const h of offlineHosts)
-            s += "\n" + (h.stale ? i18n("%1 offline, last seen %2", h.name, fmtTime(h.fetched)) : i18n("%1 offline", h.name))
-        return s
+            notes.push(h.stale ? i18n("%1 offline, last seen %2", h.name, fmtTime(h.fetched))
+                               : i18n("%1 offline", h.name))
+        if (notes.length) {
+            lines.push("")
+            for (const n of notes) lines.push(n)
+        }
+        return lines.join("\n")
     }
-
     Plasmoid.contextualActions: [
         PlasmaCore.Action {
             text: i18n("Refresh")
