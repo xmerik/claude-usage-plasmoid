@@ -11,6 +11,9 @@ KCM.SimpleKCM {
     property alias cfg_showTokens: showTokens.checked
     property alias cfg_showReset: showReset.checked
     property alias cfg_showIcon: showIcon.checked
+    property alias cfg_showLimit: showLimit.checked
+    property alias cfg_useServerLimits: useServerLimits.checked
+    property alias cfg_alertLimitPercent: alertLimit.value
     property alias cfg_remotes: remotes.text
     property alias cfg_hideWhenIdle: hideWhenIdle.checked
     property alias cfg_topItems: topItems.value
@@ -51,6 +54,11 @@ KCM.SimpleKCM {
             text: i18n("Estimated cost")
         }
         QQC2.CheckBox {
+            id: showLimit
+            enabled: useServerLimits.checked
+            text: i18n("Percent of the 5-hour limit used")
+        }
+        QQC2.CheckBox {
             id: showReset
             text: i18n("Time until the 5-hour block resets")
         }
@@ -69,6 +77,30 @@ KCM.SimpleKCM {
         }
 
         Item { Kirigami.FormData.isSection: true }
+
+        QQC2.CheckBox {
+            id: useServerLimits
+            Kirigami.FormData.label: i18n("Plan limits:")
+            text: i18n("Show usage limits from Anthropic")
+        }
+        QQC2.Label {
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 18
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            opacity: 0.7
+            text: i18n("The same 5-hour and weekly percentages the Claude apps show, read with Claude Code's sign-in on this computer. They include chat and other devices. Off: the 5-hour block is estimated from local logs.")
+        }
+        QQC2.SpinBox {
+            id: alertLimit
+            enabled: useServerLimits.checked
+            Kirigami.FormData.label: i18n("Notify when a plan limit passes:")
+            from: 0
+            to: 100
+            stepSize: 5
+            editable: true
+            textFromValue: (v) => v === 0 ? i18n("Off") : v + "%"
+            valueFromText: (t) => /off/i.test(t) ? 0 : (parseInt(String(t).replace(/[^0-9]/g, "")) || 0)
+        }
 
         QQC2.SpinBox {
             id: alertBlock

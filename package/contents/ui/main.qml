@@ -22,6 +22,7 @@ PlasmoidItem {
     function command(force) {
         return "python3 -I '" + collector + "' --top " + (cfg.topItems >= 0 ? Math.floor(cfg.topItems) : 5)
             + remotes.map(r => " --remote '" + r + "'").join("")
+            + (cfg.useServerLimits ? "" : " --no-limits")
             + (force ? " --force" : "")
     }
     // No active block and nothing wrong: optionally hide the label (and park the icon in
@@ -59,6 +60,18 @@ PlasmoidItem {
         return rows
     }
 
+    // Plan limits from Anthropic (possibly stale); null when off or never fetched.
+    readonly property var limits: cfg.useServerLimits && usage && usage.limits
+                                  && usage.limits.limits && usage.limits.limits.length ? usage.limits : null
+    function fmtPercent(p) { return Math.round(p) + "%" }
+    // Today/tomorrow-ish resets show a time; later ones a weekday too, like the Claude apps.
+    function fmtReset(iso) {
+        if (!iso) return ""
+        const d = new Date(iso)
+        if (d - new Date() < 20 * 3600 * 1000) return i18n("Reset: %1", fmtTime(iso))
+        return i18n("Resets %1 %2", d.toLocaleDateString(Qt.locale(), "ddd"), fmtTime(iso))
+    }
+
     readonly property var panelBucket: {
         if (!usage || !usage.ok) return null
         if (cfg.panelPeriod === 0) return usage.block
@@ -67,14 +80,14 @@ PlasmoidItem {
     }
 
     function fmtTokens(n) {
-        if (n === undefined || n === null) return "–"
+        if (n === undefined || n === null) return "-"
         if (n >= 1e9) return (n / 1e9).toFixed(n >= 1e10 ? 0 : 1) + "B"
         if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M"
         if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "K"
         return String(n)
     }
     function fmtCost(c) {
-        if (c === undefined || c === null) return "–"
+        if (c === undefined || c === null) return "-"
         return "$" + (c >= 100 ? c.toFixed(0) : c.toFixed(2))
     }
     function fmtMinutes(m) {
@@ -83,6 +96,20 @@ PlasmoidItem {
     }
     function fmtTime(iso) {
         return iso ? new Date(iso).toLocaleTimeString(Qt.locale(), Locale.ShortFormat) : ""
+    }
+    // Tooltip-only reset: a clock time, or a weekday plus time once it is further out.
+    function tipUntil(iso) {
+        if (!iso) return ""
+        const d = new Date(iso)
+        const time = fmtTime(iso)
+        if (d - new Date() < 20 * 3600 * 1000) return time
+        return d.toLocaleDateString(Qt.locale(), "ddd") + " " + time
+    }
+    function tipLimitLabel(kind, label) {
+        if (kind === "weekly_all") return i18n("Weekly")
+        if (kind === "weekly_opus") return i18n("Opus")
+        if (kind === "weekly_sonnet") return i18n("Sonnet")
+        return label || kind
     }
     // force: also retry remote hosts that were offline a moment ago (manual refreshes).
     function refresh(force) {
@@ -98,6 +125,9 @@ PlasmoidItem {
         const line = (label, b) => i18n("%1: %2 tokens · ≈%3 · %4", label, fmtTokens(b.tokens), fmtCost(b.cost),
                                              i18np("%1 session", "%1 sessions", b.sessions))
         const out = [i18n("Claude Code usage (%1)", new Date(usage.updated).toLocaleString(Qt.locale(), Locale.ShortFormat))]
+        if (limits)
+            for (const l of limits.limits)
+                out.push(i18n("%1: %2 used · %3", l.label, fmtPercent(l.percent), fmtReset(l.resetsAt)))
         if (usage.block)
             out.push(i18n("5h block: %1 tokens · ≈%2 · resets in %3 · %4", fmtTokens(usage.block.tokens),
                           fmtCost(usage.block.cost), fmtMinutes(usage.block.minutesLeft), blockLine(usage.block)))
@@ -116,6 +146,18 @@ PlasmoidItem {
     // so a Plasma restart doesn't repeat them.
     function checkAlerts() {
         if (!usage || !usage.ok) return
+        // Plan limits: once per limit window. Keys of windows that have ended are dropped.
+        if (cfg.alertLimitPercent > 0 && limits && !limits.stale) {
+            const keys = limits.limits.map(l => l.kind + "@" + (l.resetsAt || "").slice(0, 16))
+            let alerted = (cfg.alertedLimit || "").split(" ").filter(k => keys.includes(k))
+            limits.limits.forEach((l, i) => {
+                if (l.percent >= cfg.alertLimitPercent && !alerted.includes(keys[i])) {
+                    alerted.push(keys[i])
+                    notify(i18n("%1 at %2", l.label, fmtPercent(l.percent)), fmtReset(l.resetsAt) + ".")
+                }
+            })
+            if (alerted.join(" ") !== cfg.alertedLimit) cfg.alertedLimit = alerted.join(" ")
+        }
         const b = usage.block
         if (cfg.alertBlockCost > 0 && b && b.cost >= cfg.alertBlockCost && cfg.alertedBlock !== b.start) {
             cfg.alertedBlock = b.start
@@ -191,19 +233,37 @@ PlasmoidItem {
     toolTipSubText: {
         if (errorText) return errorText
         if (!usage) return i18n("Loading…")
+        const lines = []
+        if (limits) {
+            for (const l of limits.limits) {
+                const when = tipUntil(l.resetsAt)
+                lines.push(when
+                    ? i18n("%1: %2 until %3", tipLimitLabel(l.kind, l.label), fmtPercent(l.percent), when)
+                    : i18n("%1: %2", tipLimitLabel(l.kind, l.label), fmtPercent(l.percent)))
+            }
+            if (limits.stale) lines.push(i18n("as of %1", fmtTime(limits.fetched)))
+            lines.push("")
+        }
         const t = usage.today, b = usage.block
-        let s = i18n("Today: %1 tokens · ≈%2", fmtTokens(t.tokens), fmtCost(t.cost))
-        if (b) s += "\n" + i18n("5h block: %1 tokens · resets in %2", fmtTokens(b.tokens), fmtMinutes(b.minutesLeft))
-                    + "\n" + blockLine(b)
-        else s += "\n" + i18n("No active 5-hour block")
-        s += "\n" + i18n("Middle-click to refresh")
+        lines.push(i18n("Today: %1 · ≈%2", fmtTokens(t.tokens), fmtCost(t.cost)))
+        if (b) {
+            lines.push(i18n("Block: %1 · %2 left", fmtTokens(b.tokens), fmtMinutes(b.minutesLeft)))
+            lines.push(i18n("Pace: %1", blockLine(b)))
+        } else {
+            lines.push(i18n("No active 5-hour block"))
+        }
+        const notes = []
         for (const h of errorHosts)
-            s += "\n⚠ " + h.name + ": " + shortError(h.error)
+            notes.push("⚠ " + h.name + ": " + shortError(h.error))
         for (const h of offlineHosts)
-            s += "\n" + (h.stale ? i18n("%1 offline, last seen %2", h.name, fmtTime(h.fetched)) : i18n("%1 offline", h.name))
-        return s
+            notes.push(h.stale ? i18n("%1 offline, last seen %2", h.name, fmtTime(h.fetched))
+                               : i18n("%1 offline", h.name))
+        if (notes.length) {
+            lines.push("")
+            for (const n of notes) lines.push(n)
+        }
+        return lines.join("\n")
     }
-
     Plasmoid.contextualActions: [
         PlasmaCore.Action {
             text: i18n("Refresh")
@@ -250,6 +310,9 @@ PlasmoidItem {
                     const parts = []
                     if (root.cfg.showTokens) parts.push(root.fmtTokens(b ? b.tokens : 0))
                     if (root.cfg.showCost) parts.push(root.fmtCost(b ? b.cost : 0))
+                    const blk = root.usage && root.usage.block
+                    if (root.cfg.showLimit && root.limits && blk && blk.percent !== null && blk.percent !== undefined)
+                        parts.push(root.fmtPercent(blk.percent))
                     if (root.cfg.showReset && root.usage && root.usage.block)
                         parts.push("⟳ " + root.fmtMinutes(root.usage.block.minutesLeft))
                     return root.usage ? parts.join(" · ") : "…"
@@ -323,7 +386,59 @@ PlasmoidItem {
                         }
                     }
 
-                    // Current 5-hour block
+                    // Plan usage limits, as the Claude apps show them
+                    ColumnLayout {
+                        visible: !root.errorText && !!root.limits
+                        Layout.fillWidth: true
+                        spacing: Kirigami.Units.smallSpacing
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            PlasmaComponents.Label {
+                                text: root.limits && root.limits.plan
+                                      ? i18n("Plan usage limits · %1", root.limits.plan) : i18n("Plan usage limits")
+                                font.bold: true
+                                Layout.fillWidth: true
+                            }
+                            PlasmaComponents.Label {
+                                visible: !!(root.limits && root.limits.stale)
+                                text: root.limits ? i18n("as of %1", root.fmtTime(root.limits.fetched)) : ""
+                                opacity: 0.6
+                                font: Kirigami.Theme.smallFont
+                                HoverHandler { id: staleHover }
+                                PlasmaComponents.ToolTip.text: root.limits ? root.limits.error || "" : ""
+                                PlasmaComponents.ToolTip.visible: staleHover.hovered
+                            }
+                        }
+                        Repeater {
+                            model: root.limits ? root.limits.limits : []
+                            ColumnLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: 2
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    PlasmaComponents.Label { text: modelData.label; Layout.fillWidth: true }
+                                    PlasmaComponents.Label { text: root.fmtReset(modelData.resetsAt); opacity: 0.7 }
+                                    PlasmaComponents.Label {
+                                        text: root.fmtPercent(modelData.percent)
+                                        horizontalAlignment: Text.AlignRight
+                                        Layout.minimumWidth: Kirigami.Units.gridUnit * 2
+                                        font.features: { "tnum": 1 }
+                                    }
+                                }
+                                PlasmaComponents.ProgressBar {
+                                    Layout.fillWidth: true
+                                    from: 0
+                                    to: 100
+                                    value: Math.min(100, modelData.percent)
+                                }
+                            }
+                        }
+                    }
+
+                    // Current 5-hour block. Phrases that were joined with · sit on the
+                    // same three lines, spread across the width.
                     ColumnLayout {
                         visible: !root.errorText && !!root.usage
                         Layout.fillWidth: true
@@ -331,40 +446,83 @@ PlasmoidItem {
 
                         RowLayout {
                             Layout.fillWidth: true
-                            PlasmaComponents.Label {
-                                text: i18n("Current 5-hour block")
-                                font.bold: true
-                                Layout.fillWidth: true
-                            }
+                            visible: !!(root.usage && root.usage.block)
+                            spacing: Kirigami.Units.largeSpacing
+
                             PlasmaComponents.Label {
                                 opacity: 0.7
+                                font.features: { "tnum": 1 }
                                 text: root.usage && root.usage.block
-                                      ? i18n("%1–%2 · resets in %3", root.fmtTime(root.usage.block.start),
-                                             root.fmtTime(root.usage.block.end), root.fmtMinutes(root.usage.block.minutesLeft))
-                                      : i18n("No active block")
+                                      ? i18n("%1-%2", root.fmtTime(root.usage.block.start),
+                                             root.fmtTime(root.usage.block.end))
+                                        + (root.usage.block.estimated ? " " + i18n("(estimated)") : "")
+                                      : ""
                             }
+                            Item { Layout.fillWidth: true }
+                            PlasmaComponents.Label {
+                                opacity: 0.7
+                                font.features: { "tnum": 1 }
+                                text: root.usage && root.usage.block
+                                      ? i18n("resets in %1", root.fmtMinutes(root.usage.block.minutesLeft))
+                                      : ""
+                            }
+                        }
+                        PlasmaComponents.Label {
+                            visible: !!(root.usage && !root.usage.block)
+                            opacity: 0.7
+                            text: i18n("No active block")
                         }
                         PlasmaComponents.ProgressBar {
                             Layout.fillWidth: true
-                            visible: !!(root.usage && root.usage.block)
+                            visible: !!(root.usage && root.usage.block) && !root.limits
                             from: 0
                             to: 300
                             value: root.usage && root.usage.block ? 300 - root.usage.block.minutesLeft : 0
                         }
-                        PlasmaComponents.Label {
+                        RowLayout {
+                            Layout.fillWidth: true
                             visible: !!(root.usage && root.usage.block)
-                            text: root.usage && root.usage.block
-                                  ? i18n("%1 tokens · ≈%2 · %3 requests", root.fmtTokens(root.usage.block.tokens),
-                                         root.fmtCost(root.usage.block.cost), root.usage.block.messages)
-                                  : ""
-                        }
-                        PlasmaComponents.Label {
-                            visible: !!(root.usage && root.usage.block)
-                            opacity: 0.7
-                            text: root.usage && root.usage.block ? root.blockLine(root.usage.block) : ""
+                            spacing: Kirigami.Units.largeSpacing
+                            HoverHandler { id: burnHover }
                             PlasmaComponents.ToolTip.text: i18n("Average since the block's first request, projected to the reset if usage continues at this pace.")
                             PlasmaComponents.ToolTip.visible: burnHover.hovered
-                            HoverHandler { id: burnHover }
+
+                            PlasmaComponents.Label {
+                                opacity: 0.7
+                                font.features: { "tnum": 1 }
+                                text: root.usage && root.usage.block
+                                      ? i18n("≈%1/h", root.fmtCost(root.usage.block.costPerHour)) : ""
+                            }
+                            Item { Layout.fillWidth: true }
+                            PlasmaComponents.Label {
+                                opacity: 0.7
+                                font.features: { "tnum": 1 }
+                                text: root.usage && root.usage.block
+                                      ? i18n("≈%1 by reset", root.fmtCost(root.usage.block.projectedCost)) : ""
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            visible: !!(root.usage && root.usage.block)
+                            spacing: Kirigami.Units.largeSpacing
+
+                            PlasmaComponents.Label {
+                                font.features: { "tnum": 1 }
+                                text: root.usage && root.usage.block
+                                      ? i18n("%1 tokens", root.fmtTokens(root.usage.block.tokens)) : ""
+                            }
+                            Item { Layout.fillWidth: true }
+                            PlasmaComponents.Label {
+                                font.features: { "tnum": 1 }
+                                text: root.usage && root.usage.block
+                                      ? i18n("≈%1", root.fmtCost(root.usage.block.cost)) : ""
+                            }
+                            Item { Layout.fillWidth: true }
+                            PlasmaComponents.Label {
+                                font.features: { "tnum": 1 }
+                                text: root.usage && root.usage.block
+                                      ? i18n("%1 requests", root.usage.block.messages) : ""
+                            }
                         }
                     }
 
@@ -379,7 +537,7 @@ PlasmoidItem {
                         // One flat list of cells, row by row: header row, then Today / 7 days / 30 days.
                         Repeater {
                             model: {
-                                const cells = [{ t: "" }, { t: i18n("Tokens"), h: true }, { t: i18n("≈ Cost"), h: true }, { t: i18n("Sessions"), h: true }]
+                                const cells = [{ t: "" }, { t: i18n("Tokens"), h: true }, { t: i18n("Avg Cost"), h: true }, { t: i18n("Sessions"), h: true }]
                                 if (root.usage && root.usage.ok) {
                                     for (const [label, b] of [[i18n("Today"), root.usage.today],
                                                               [i18n("Last 7 days"), root.usage.week],
