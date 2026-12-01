@@ -120,6 +120,18 @@ PlasmoidItem {
     function blockLine(b) {
         return i18n("≈%1/h · ≈%2 by reset", fmtCost(b.costPerHour), fmtCost(b.projectedCost))
     }
+    // The token total adds cache reads, which are most of it and weigh little against plan
+    // limits. Show each host's share and the cache-read part separately so the total isn't
+    // read as plan usage. Hosts line only appears when more than one host has tokens.
+    function hostSplit(b) {
+        if (!b || !b.hosts) return ""
+        const shown = b.hosts.filter(h => h.tokens > 0)
+        if (shown.length < 2) return ""
+        return shown.map(h => h.name + " " + fmtTokens(h.tokens)).join(" · ")
+    }
+    function cacheNote(b) {
+        return b && b.cacheRead > 0 ? i18n("%1 of it cache reads", fmtTokens(b.cacheRead)) : ""
+    }
     function summaryText() {
         if (!usage || !usage.ok) return errorText || i18n("Claude Code usage unavailable")
         const line = (label, b) => i18n("%1: %2 tokens · ≈%3 · %4", label, fmtTokens(b.tokens), fmtCost(b.cost),
@@ -131,7 +143,10 @@ PlasmoidItem {
         if (usage.block)
             out.push(i18n("5h block: %1 tokens · ≈%2 · resets in %3 · %4", fmtTokens(usage.block.tokens),
                           fmtCost(usage.block.cost), fmtMinutes(usage.block.minutesLeft), blockLine(usage.block)))
-        out.push(line(i18n("Today"), usage.today), line(i18n("Last 7 days"), usage.week), line(i18n("Last 30 days"), usage.month))
+        out.push(line(i18n("Today"), usage.today))
+        if (hostSplit(usage.today)) out.push("  " + hostSplit(usage.today))
+        if (cacheNote(usage.today)) out.push("  " + cacheNote(usage.today))
+        out.push(line(i18n("Last 7 days"), usage.week), line(i18n("Last 30 days"), usage.month))
         return out.join("\n")
     }
     function copySummary() {
@@ -246,6 +261,8 @@ PlasmoidItem {
         }
         const t = usage.today, b = usage.block
         lines.push(i18n("Today: %1 · ≈%2", fmtTokens(t.tokens), fmtCost(t.cost)))
+        if (hostSplit(t)) lines.push("  " + hostSplit(t))
+        if (cacheNote(t)) lines.push("  " + cacheNote(t))
         if (b) {
             lines.push(i18n("Block: %1 · %2 left", fmtTokens(b.tokens), fmtMinutes(b.minutesLeft)))
             lines.push(i18n("Pace: %1", blockLine(b)))
