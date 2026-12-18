@@ -32,12 +32,17 @@ Download `claude-usage-*.plasmoid` from the
 [latest release](https://github.com/xmerik/claude-usage-plasmoid/releases/latest), then:
 
 ```bash
-kpackagetool6 -t Plasma/Applet -i claude-usage-1.4.1.plasmoid
+kpackagetool6 -t Plasma/Applet -i claude-usage-1.4.2.plasmoid
 systemctl --user restart plasma-plasmashell
 ```
 
 Then right-click the panel → **Add or Manage Widgets** → **Claude Code Usage**.
 To upgrade, use `-u` instead of `-i`. From a clone, pass `package` instead of the file.
+
+From 1.4.2 on, the widget can update itself: right-click → **Configure** → **Check for
+Updates**. It asks GitHub for the latest release only when you click, and installs it only
+when you click **Install**. Before upgrading, it checks that the download is this widget at
+the offered version. Log out and back in, or restart Plasma, to load the new version.
 
 Works on any Plasma 6 desktop (Kubuntu, Fedora KDE, KDE neon, Arch, …). If the widget
 says it can't run the collector, install Plasma 5 Support (`sudo dnf install
