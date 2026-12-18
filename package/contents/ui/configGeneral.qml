@@ -124,8 +124,10 @@ KCM.SimpleKCM {
             Kirigami.FormData.label: i18n("Projects and models:")
             from: 0
             to: 50
+            editable: true
             textFromValue: (v) => v === 0 ? i18n("Show all") : i18n("Top %1, then others", v)
-            valueFromText: (t) => parseInt(t) || 0
+            // The shown text is "Top 5, then others", so take its digits ("Show all" has none).
+            valueFromText: (t) => parseInt(String(t).replace(/[^0-9]/g, "")) || 0
         }
 
         Item { Kirigami.FormData.isSection: true }

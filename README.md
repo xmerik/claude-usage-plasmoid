@@ -32,7 +32,7 @@ Download `claude-usage-*.plasmoid` from the
 [latest release](https://github.com/xmerik/claude-usage-plasmoid/releases/latest), then:
 
 ```bash
-kpackagetool6 -t Plasma/Applet -i claude-usage-1.4.2.plasmoid
+kpackagetool6 -t Plasma/Applet -i claude-usage-1.4.3.plasmoid
 systemctl --user restart plasma-plasmashell
 ```
 
