@@ -3,6 +3,7 @@ import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
+import org.kde.plasma.plasma5support as P5Support
 
 KCM.SimpleKCM {
     property alias cfg_refreshSeconds: refresh.value
@@ -22,6 +23,57 @@ KCM.SimpleKCM {
 
     readonly property var dollars: (v) => v === 0 ? i18n("Off") : "$" + v
     readonly property var parseDollars: (t) => /off/i.test(t) ? 0 : (parseInt(String(t).replace(/[^0-9]/g, "")) || 0)
+
+    // Updates: checked only when the button is clicked, installed only on a second click.
+    readonly property string updater: Qt.resolvedUrl("../code/update.py").toString().replace(/^file:\/\//, "")
+    property string updateState: ""   // checking | current | available | installing | installed | error
+    property string updateMessage: ""
+    property var release: null        // update.py --check output
+    readonly property bool updateBusy: updateState === "checking" || updateState === "installing"
+    readonly property var shellQuote: (s) => "'" + String(s).replace(/'/g, "'\\''") + "'"
+
+    function runUpdater(args, state) {
+        updateState = state
+        updateMessage = ""
+        const cmd = "python3 -I " + shellQuote(updater) + " " + args
+        updateSource.disconnectSource(cmd)
+        updateSource.connectSource(cmd)
+    }
+    function checkForUpdates() {
+        release = null
+        runUpdater("--check", "checking")
+    }
+    function installUpdate() {
+        runUpdater("--install " + shellQuote(release.asset) + " " + shellQuote(release.latest), "installing")
+    }
+
+    P5Support.DataSource {
+        id: updateSource
+        engine: "executable"
+        connectedSources: []
+        onNewData: (source, data) => {
+            disconnectSource(source)
+            const installing = updateState === "installing"
+            let out
+            try {
+                out = JSON.parse(data.stdout)
+            } catch (e) {
+                out = {ok: false, error: (data.stderr || "").trim() || i18n("Updater exited with code %1", data["exit code"])}
+            }
+            if (!out.ok) {
+                updateState = "error"
+                updateMessage = installing ? i18n("Install failed: %1", out.error) : i18n("Couldn't check: %1", out.error)
+            } else if (installing) {
+                updateState = "installed"
+                updateMessage = i18n("Installed %1. Log out and back in, or restart Plasma, to load it.", out.installed)
+            } else {
+                release = out
+                updateState = out.newer ? "available" : "current"
+                updateMessage = out.newer ? i18n("Version %1 is available (installed: %2).", out.latest, out.installed)
+                                          : i18n("Up to date (%1).", out.installed)
+            }
+        }
+    }
 
     Kirigami.FormLayout {
         QQC2.SpinBox {
@@ -145,6 +197,45 @@ KCM.SimpleKCM {
             font: Kirigami.Theme.smallFont
             opacity: 0.7
             text: i18n("One per line: an SSH host (from ~/.ssh/config) and its Claude folder. Needs key-based SSH and python3 on the host. Only token counts are transferred.")
+        }
+
+        Item { Kirigami.FormData.isSection: true }
+
+        RowLayout {
+            Kirigami.FormData.label: i18n("Updates:")
+            QQC2.Button {
+                text: i18n("Check for Updates")
+                icon.name: "view-refresh"
+                // After an install this page is the previous version's until Plasma restarts.
+                enabled: !updateBusy && updateState !== "installed"
+                onClicked: checkForUpdates()
+            }
+            QQC2.Button {
+                visible: updateState === "available"
+                text: release ? i18n("Install %1", release.latest) : ""
+                icon.name: "download"
+                onClicked: installUpdate()
+            }
+            QQC2.BusyIndicator {
+                visible: updateBusy
+                running: visible
+                Layout.preferredHeight: Kirigami.Units.iconSizes.medium
+                Layout.preferredWidth: Layout.preferredHeight
+            }
+        }
+        QQC2.Label {
+            visible: updateMessage !== ""
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 18
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            color: updateState === "error" ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
+            opacity: updateState === "error" ? 1 : 0.7
+            text: updateMessage
+        }
+        Kirigami.UrlButton {
+            visible: !!release && (updateState === "available" || updateState === "current")
+            url: release ? release.page : ""
+            text: updateState === "available" ? i18n("What's new in %1", release ? release.latest : "") : i18n("Release notes")
         }
     }
 }
